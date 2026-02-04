@@ -19,7 +19,6 @@ import sys
 import time
 import threading
 
-
 class GraspMode:
     def __init__(self, args, only_grasp=True):
         self.args = args
@@ -43,7 +42,6 @@ class GraspMode:
         self.socket.setsockopt(zmq.LINGER, 0)          # 关闭时别卡
         self.socket.setsockopt(zmq.SNDTIMEO, 3000)     # send 最多等 3s
         self.socket.setsockopt(zmq.RCVTIMEO, 3000)     # recv 最多等 3s
-
 
     def run(self):
         # ===== DEBUG: ping server BEFORE moving robot =====
@@ -70,7 +68,6 @@ class GraspMode:
             print("[main] server ping FAILED:", repr(e))
         # ===== END DEBUG =====
         print("didn't enter loop")
-
 
         while True:
             print("before goto_init")
@@ -266,6 +263,7 @@ class GraspMode:
 
                     step_info["actions"] = abs_actions
                     try:
+                        print(f"[control] {len(abs_actions)} actions returned; waiting for your Enter before each step...")
                         self.robot_controller.execute_waypoints(abs_actions)
                     except RuntimeError:
                         continue
@@ -389,3 +387,4 @@ class GraspMode:
         bytes_io = io.BytesIO()
         PIL.Image.fromarray(image).save(bytes_io, format="JPEG")
         return bytes_io.getvalue()
+

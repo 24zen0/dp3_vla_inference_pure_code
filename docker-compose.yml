@@ -13,6 +13,8 @@ services:
     build: .
     network_mode: host
     privileged: true
+    environment:
+      - ROBOT_IP=${ROBOT_IP}
     stdin_open: true # docker run -i
     tty: true # docker run -t
     depends_on:
@@ -49,9 +51,6 @@ services:
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - .:/catkin_ws/src/vla-franka
-      # 添加这两行
-      - /usr/lib/x86_64-linux-gnu/libnvcuvid.so.1:/usr/lib/x86_64-linux-gnu/libnvcuvid.so.1:ro
-      - /usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1:ro
     network_mode: host
     privileged: true
     stdin_open: true # docker run -i

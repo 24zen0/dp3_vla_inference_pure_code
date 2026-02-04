@@ -15,7 +15,6 @@ import time
 
 from .common import MAX_HEIGHT, MIN_HEIGHT, POS_TOL, ROT_TOL, FORCE_LIMIT
 
-
 class FrankaROSController:
     ROBOT_MODE_OTHER=0
     ROBOT_MODE_IDLE=1
@@ -109,6 +108,21 @@ class FrankaROSController:
         # wait for the first transform
         time.sleep(0.3)
 
+    def _wait_for_user_step(self, idx, total, waypoint):
+        """Pause before each control step so the operator can inspect the action."""
+        pos, _, gripper_action = waypoint
+        action = {1.: "open", -1.: "close", 0.: "hold"}.get(gripper_action, str(gripper_action))
+        label = "pre-move" if idx == 0 else f"step {idx}/{total}"
+        msg = (
+            f"[{label}] next: move to "
+            f"({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}), gripper: {action}. "
+            "Press Enter to execute (EOF -> continue). "
+        )
+        try:
+            input(msg)
+        except EOFError:
+            print("[step] stdin closed; continuing without pause.")
+
     def set_waypoint(self, pos, ori_mat, force=False):
         if not force and self.abnormal:
             raise RuntimeError('robot abnormal')
@@ -194,7 +208,9 @@ class FrankaROSController:
         """
         if self.abnormal:
             raise RuntimeError('robot abnormal')
-        for waypoint in waypoints:
+        total = len(waypoints)
+        for idx, waypoint in enumerate(waypoints, start=1):
+            self._wait_for_user_step(idx, total, waypoint)
             # now gripper
             gripper_action = waypoint[2]
             desired_gripper_status = None
@@ -227,9 +243,12 @@ class FrankaROSController:
                 first_ga = wp[-1]
                 break
         if not (self.gripper_status == 'close' and first_ga == 1.):
+            self._wait_for_user_step(0, len(waypoints), waypoints[-1])
             self.set_waypoint(*waypoints[-1][:2])
 
-        for pos, ori_mat, gripper_action in waypoints:
+        total = len(waypoints)
+        for idx, (pos, ori_mat, gripper_action) in enumerate(waypoints, start=1):
+            self._wait_for_user_step(idx, total, (pos, ori_mat, gripper_action))
             desired_gripper_status = None
             if gripper_action == -1. and self.gripper_status != 'close':
                 desired_gripper_status = 'close'
@@ -286,19 +305,14 @@ class FrankaROSController:
         return sum(self.gripper_joint_positions)
 
     def move_gripper(self, status):
-        print("in move_gripper ")
-        print(f"gripper is {status}")
+        print(f"[gripper] command: {status}")
 
         if self.abnormal:
             raise RuntimeError('robot abnormal')
         if status == 'open':
-            print("in open")
             goal = MoveGoal(width=0.08, speed=0.1)
-            print("Set goal")
             self.gripper_move_client.send_goal(goal)
-            print(" send goal")
             self.gripper_move_client.wait_for_result(timeout=rospy.Duration(2))
-            print("wait")
         elif status == 'close':
             goal = GraspGoal(width=0.04, speed=0.2, force=30)
             goal.epsilon.inner = 0.04
@@ -306,6 +320,7 @@ class FrankaROSController:
             self.gripper_grasp_client.send_goal(goal)
             self.gripper_grasp_client.wait_for_result(timeout=rospy.Duration(2))
         self.gripper_status = status
+        print(f"[gripper] executed: {status}")
 
     def update_tf(self, frame_id, xyz, rpy):
         msg = TransformStamped()
@@ -337,3 +352,4 @@ class FrankaROSController:
             if spent_time > timeout:
                 raise TimeoutError(f"control timeout with pos_diff {pos_diff:.4f}m angle_diff {rot_diff / np.pi * 180:.2f}d spent_time {spent_time:.4f}s")
             time.sleep(0.1)
+
