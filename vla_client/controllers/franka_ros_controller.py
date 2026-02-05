@@ -94,6 +94,11 @@ class FrankaROSController:
         self.latest_franka_state = None
         self.external_force = None
 
+        # Action/state debug printing (always on, no env gating)
+        self._action_debug = True
+        self._action_debug_every = 1
+        self._action_debug_counter = 0
+
         while self.latest_franka_state is None or self.external_force is None:
             time.sleep(0.1)
 
@@ -136,6 +141,19 @@ class FrankaROSController:
         msg.pose.orientation.w, msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z = t3d.quaternions.mat2quat(mat[:3, :3])
         self.eef_pose_publisher.publish(msg)
         self.last_waypoint = (pos, ori_mat)
+
+        if self._action_debug:
+            self._action_debug_counter += 1
+            if self._action_debug_counter % max(1, self._action_debug_every) == 0:
+                rpy = t3d.euler.mat2euler(ori_mat)
+                qw, qx, qy, qz = msg.pose.orientation.w, msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z
+                print(
+                    "[franka][cmd_waypoint] "
+                    f"sim_xyz=({float(pos[0]):+.4f},{float(pos[1]):+.4f},{float(pos[2]):+.4f}) "
+                    f"sim_rpy(rad)=({float(rpy[0]):+.4f},{float(rpy[1]):+.4f},{float(rpy[2]):+.4f}) "
+                    f"pub_xyz=({float(msg.pose.position.x):+.4f},{float(msg.pose.position.y):+.4f},{float(msg.pose.position.z):+.4f}) "
+                    f"pub_quat(wxyz)=({float(qw):+.4f},{float(qx):+.4f},{float(qy):+.4f},{float(qz):+.4f})"
+                )
 
     def is_abnormal(self):
         return self.robot_mode not in [self.ROBOT_MODE_MOVE, self.ROBOT_MODE_IDLE, self.ROBOT_MODE_USER_STOPPED, self.ROBOT_MODE_GUIDING]
@@ -266,7 +284,18 @@ class FrankaROSController:
         mat = np.array(self.latest_franka_state.O_T_EE).reshape((4,4)).T @ self.REAL_EEF_TO_SIM_EEF
         pos = mat[:3, 3]
         rot_mat = mat[:3, :3]
-        return np.array([*pos, *t3d.euler.mat2euler(rot_mat), 1 if self.gripper_status == 'open' else 0])
+        euler = t3d.euler.mat2euler(rot_mat)
+        out = np.array([*pos, *euler, 1 if self.gripper_status == 'open' else 0])
+        if self._action_debug:
+            self._action_debug_counter += 1
+            if self._action_debug_counter % max(1, self._action_debug_every) == 0:
+                print(
+                    "[franka][state_latest] "
+                    f"sim_xyz=({float(pos[0]):+.4f},{float(pos[1]):+.4f},{float(pos[2]):+.4f}) "
+                    f"sim_rpy(rad)=({float(euler[0]):+.4f},{float(euler[1]):+.4f},{float(euler[2]):+.4f}) "
+                    f"grip={'open' if self.gripper_status == 'open' else 'close' if self.gripper_status == 'close' else str(self.gripper_status)}"
+                )
+        return out
 
     def get_eef_pose(self, before=0.):
         if self.time_mode == 'logical':
@@ -296,6 +325,18 @@ class FrankaROSController:
         real_pose_mat[:3, :3] = t3d.quaternions.quat2mat(real_ori_quat_sxyz)
         sim_pose_mat = real_pose_mat @ self.REAL_EEF_TO_SIM_EEF
         sim_pos = sim_pose_mat[:3, 3]
+        if self._action_debug:
+            self._action_debug_counter += 1
+            if self._action_debug_counter % max(1, self._action_debug_every) == 0:
+                sim_rpy = t3d.euler.mat2euler(sim_pose_mat[:3, :3])
+                print(
+                    "[franka][state_tf] "
+                    f"real_xyz=({float(real_pos[0]):+.4f},{float(real_pos[1]):+.4f},{float(real_pos[2]):+.4f}) "
+                    f"real_quat(wxyz)=({float(real_ori_quat_sxyz[0]):+.4f},{float(real_ori_quat_sxyz[1]):+.4f},{float(real_ori_quat_sxyz[2]):+.4f},{float(real_ori_quat_sxyz[3]):+.4f}) "
+                    f"sim_xyz=({float(sim_pos[0]):+.4f},{float(sim_pos[1]):+.4f},{float(sim_pos[2]):+.4f}) "
+                    f"sim_rpy(rad)=({float(sim_rpy[0]):+.4f},{float(sim_rpy[1]):+.4f},{float(sim_rpy[2]):+.4f}) "
+                    f"grip={'open' if self.gripper_status == 'open' else 'close' if self.gripper_status == 'close' else str(self.gripper_status)}"
+                )
         return (sim_pos, sim_pose_mat[:3, :3], 1 if self.gripper_status == 'open' else -1)
 
     def get_qpos(self):

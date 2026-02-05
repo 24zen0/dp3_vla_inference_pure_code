@@ -42,6 +42,12 @@ class GraspMode:
         self.socket.setsockopt(zmq.LINGER, 0)          # 关闭时别卡
         self.socket.setsockopt(zmq.SNDTIMEO, 3000)     # send 最多等 3s
         self.socket.setsockopt(zmq.RCVTIMEO, 3000)     # recv 最多等 3s
+        self._log_step = 0
+
+        # Action/state debug (always on, no env gating)
+        self._action_debug = True
+        self._action_debug_every = 1
+        self._action_debug_counter = 0
 
     def run(self):
         # ===== DEBUG: ping server BEFORE moving robot =====
@@ -144,9 +150,20 @@ class GraspMode:
 
                     prev_eef_pose = self.robot_controller.get_eef_pose(0.3)
                     eef_pose = self.robot_controller.get_eef_pose()
+                    self._log_step += 1
+                    step = self._log_step
 
                     img_wrist_bytes = self._compress_image(left_rgb)   # left camera
                     img_bytes = self._compress_image(right_rgb)        # right camera
+
+                    # ----- state_controller_tx (before send) -----
+                    dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in eef_pose.tolist()]
+                    print(
+                        "[state_controller_tx][delta_pos] "
+                        f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
+                        f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
+                        f"[gripper] g={grip:+.3f} | env_id={self.env_id} step={step}"
+                    )
 
                     message = {
                         "text": instruction,
@@ -247,12 +264,41 @@ class GraspMode:
                         self.camera_visualizer.set_bbox(1, (debug["bbox"][1], (224, 224)))
 
                     delta_actions = response["result"]
+                    act_rows = delta_actions if getattr(delta_actions, "ndim", 1) > 1 else [delta_actions]
+                    for sub_idx, action in enumerate(act_rows):
+                        dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in action.tolist()]
+                        print(
+                            "[action_controller_rx][delta_pos] "
+                            f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
+                            f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
+                            f"[gripper] g={grip:+.3f} | env_id={self.env_id} step={step} substep={sub_idx}"
+                        )
+                    self._action_debug_counter += 1
+
                     current_position = eef_pose[:3]
                     current_orientation_mat = t3d.euler.euler2mat(*eef_pose[3:6])
                     abs_actions = []
                     cnt = 0
+
+                    if self._action_debug and (self._action_debug_counter % max(1, self._action_debug_every) == 0):
+                        ee0 = eef_pose
+                        print(
+                            "[rx][state] "
+                            f"eef_xyz=({ee0[0]:+.4f},{ee0[1]:+.4f},{ee0[2]:+.4f}) "
+                            f"eef_rpy(rad)=({ee0[3]:+.4f},{ee0[4]:+.4f},{ee0[5]:+.4f}) "
+                            f"grip={ee0[6]:+.1f}"
+                        )
+
                     for action in delta_actions:
                         assert action[6] in [-1., 1., 0.], "please quantize gripper actions before passing it to me"
+                        if self._action_debug and (self._action_debug_counter % max(1, self._action_debug_every) == 0):
+                            dx, dy, dz, dr, dp, dyaw, g = [float(x) for x in action.tolist()]
+                            print(
+                                "[rx][delta_cmd] "
+                                f"step={cnt} dp=({dx:+.4f},{dy:+.4f},{dz:+.4f}) "
+                                f"drpy(rad)=({dr:+.4f},{dp:+.4f},{dyaw:+.4f}) "
+                                f"grip={g:+.1f}"
+                            )
                         target_position = current_position + action[:3]
                         target_orientation_mat = t3d.euler.euler2mat(*action[3:6]) @ current_orientation_mat
                         abs_actions.append((target_position, target_orientation_mat, action[6]))
@@ -267,6 +313,38 @@ class GraspMode:
                         self.robot_controller.execute_waypoints(abs_actions)
                     except RuntimeError:
                         continue
+
+                    # ----- state_controller_tx_after (post execution) -----
+                    eef_after = self.robot_controller.get_eef_pose()
+                    dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in eef_after.tolist()]
+                    print(
+                        "[state_controller_tx_after][delta_pos] "
+                        f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
+                        f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
+                        f"[gripper] g={grip:+.3f} | env_id={self.env_id} step={step}"
+                    )
+
+                    # After executing, sample actual pose and print end error vs last target (best-effort).
+                    if self._action_debug and (self._action_debug_counter % max(1, self._action_debug_every) == 0) and len(abs_actions) > 0:
+                        try:
+                            eef_after = self.robot_controller.get_eef_pose()
+                            last_target_pos, last_target_R, last_target_g = abs_actions[-1]
+                            last_target_rpy = t3d.euler.mat2euler(last_target_R)
+                            pos_err = np.linalg.norm(np.asarray(last_target_pos) - np.asarray(eef_after[:3]))
+                            print(
+                                "[rx][state_after] "
+                                f"eef_xyz=({eef_after[0]:+.4f},{eef_after[1]:+.4f},{eef_after[2]:+.4f}) "
+                                f"eef_rpy(rad)=({eef_after[3]:+.4f},{eef_after[4]:+.4f},{eef_after[5]:+.4f}) "
+                                f"grip={eef_after[6]:+.1f}"
+                            )
+                            print(
+                                "[rx][target_last] "
+                                f"xyz=({float(last_target_pos[0]):+.4f},{float(last_target_pos[1]):+.4f},{float(last_target_pos[2]):+.4f}) "
+                                f"rpy(rad)=({float(last_target_rpy[0]):+.4f},{float(last_target_rpy[1]):+.4f},{float(last_target_rpy[2]):+.4f}) "
+                                f"grip={float(last_target_g):+.1f} | pos_err={pos_err:.4f}m"
+                            )
+                        except Exception as e:
+                            print("[rx][state_after] failed to read pose:", repr(e))
 
                     recorder.submit_step(step_info)
 
