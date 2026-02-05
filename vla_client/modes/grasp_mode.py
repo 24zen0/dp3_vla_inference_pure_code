@@ -35,6 +35,8 @@ class GraspMode:
 
         self.robot_lock = threading.RLock()
         self.env_id = random.randint(0, 1000000000)
+        self._mirror_buffer = []
+        self.robot_controller.set_log_sink(self._mirror_sink)
 
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REQ)
@@ -68,17 +70,17 @@ class GraspMode:
             }
             sock.send_pyobj(test_data)
             resp = sock.recv_pyobj()
-            print("[main] server ping ok, resp:", resp)
+            self._mirror_log(f"[main] server ping ok, resp: {resp}")
             sock.close(0)
         except Exception as e:
-            print("[main] server ping FAILED:", repr(e))
+            self._mirror_log(f"[main] server ping FAILED: {repr(e)}")
         # ===== END DEBUG =====
-        print("didn't enter loop")
+        self._mirror_log("didn't enter loop")
 
         while True:
-            print("before goto_init")
+            self._mirror_log("before goto_init")
             self._goto_init()
-            print("after goto_init")
+            self._mirror_log("after goto_init")
             self.robot_controller.reset_history()
 
             termios.tcflush(sys.stdin, termios.TCIOFLUSH)
@@ -87,7 +89,7 @@ class GraspMode:
             self._run_once(instruction)
 
     def _run_once(self, instruction):
-        print("into _run_once")
+        self._mirror_log("into _run_once")
         self.finished = False
         self.paused = False
         timer = Timer()
@@ -158,7 +160,7 @@ class GraspMode:
 
                     # ----- state_controller_tx (before send) -----
                     dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in eef_pose.tolist()]
-                    print(
+                    self._mirror_log(
                         "[state_controller_tx][delta_pos] "
                         f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
                         f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
@@ -178,6 +180,9 @@ class GraspMode:
                         # 强烈建议带上，方便服务端区分编码
                         "depth_encoding": "png_bitcast_f32",
                     }
+                    mirror_lines = self._drain_mirror_logs()
+                    if mirror_lines:
+                        message["client_log_lines"] = mirror_lines
 
                     # ---------------------- DEBUG (send-side) ----------------------
                     # 只在你排错时开，确认稳定后删掉这段。
@@ -192,57 +197,64 @@ class GraspMode:
                         arr_u8 = np.array(Image.open(io.BytesIO(depth_png)))
                         # expect HxWx4
                         if arr_u8.ndim != 3 or arr_u8.shape[2] != 4 or arr_u8.dtype != np.uint8:
-                            print("[tx][depth] decoded unexpected:", arr_u8.shape, arr_u8.dtype)
+                            self._mirror_log(f"[tx][depth] decoded unexpected: {arr_u8.shape} {arr_u8.dtype}")
                             return
                         d = arr_u8.view(np.float32).reshape(arr_u8.shape[0], arr_u8.shape[1])
                         valid = np.isfinite(d) & (d > 0)
                         if valid.any():
-                            print("[tx][depth] shape", d.shape,
-                                  "valid_ratio", float(valid.mean()),
-                                  "min", float(d[valid].min()),
-                                  "max", float(d[valid].max()))
+                            self._mirror_log(
+                                f"[tx][depth] shape {d.shape} "
+                                f"valid_ratio {float(valid.mean())} "
+                                f"min {float(d[valid].min())} "
+                                f"max {float(d[valid].max())}"
+                            )
                         else:
-                            print("[tx][depth] shape", d.shape, "valid_ratio", 0.0, "min/max=None")
+                            self._mirror_log(f"[tx][depth] shape {d.shape} valid_ratio 0.0 min/max=None")
 
                     # types + png magic
-                    print("[tx] img types:", type(img_bytes), type(img_wrist_bytes), type(compressed_depth))
-                    print("[tx] png magic:",
-                          _is_png_bytes(img_bytes),
-                          _is_png_bytes(img_wrist_bytes),
-                          _is_png_bytes(compressed_depth))
+                    self._mirror_log(f"[tx] img types: {type(img_bytes)} {type(img_wrist_bytes)} {type(compressed_depth)}")
+                    self._mirror_log(
+                        f"[tx] png magic: "
+                        f"{_is_png_bytes(img_bytes)} "
+                        f"{_is_png_bytes(img_wrist_bytes)} "
+                        f"{_is_png_bytes(compressed_depth)}"
+                    )
 
                     # sanity decode depth and print stats
                     try:
                         _dbg_decode_depth_png(compressed_depth)
                     except Exception as e:
-                        print("[tx][depth] decode failed:", repr(e))
+                        self._mirror_log(f"[tx][depth] decode failed: {repr(e)}")
                     # -------------------- DEBUG end --------------------
 
-                    print("before timer request")
+                    self._mirror_log("before timer request")
                     
                     # ---------------------- DEBUG (send-side) ----------------------
 
                     with timer("request"):
                         try:
                             t0 = time.time()
-                            print("[request] sending... keys=", sorted(message.keys()))
+                            self._mirror_log(f"[request] sending... keys= {sorted(message.keys())}")
                             self.socket.send_pyobj(message)
-                            print(f"[request] sent in {time.time()-t0:.3f}s, waiting reply...")
+                            self._mirror_log(f"[request] sent in {time.time()-t0:.3f}s, waiting reply...")
 
                             t1 = time.time()
                             response = self.socket.recv_pyobj()
-                            print(f"[request] got reply in {time.time()-t1:.3f}s, keys=", sorted(response.keys()) if isinstance(response, dict) else type(response))
+                            keys = sorted(response.keys()) if isinstance(response, dict) else type(response)
+                            self._mirror_log(f"[request] got reply in {time.time()-t1:.3f}s, keys= {keys}")
 
                         except zmq.Again:
-                            print("[request] TIMEOUT waiting for server reply (or send timeout). "
-                                "Check: server process alive? correct ip/port? server stuck/not replying?")
+                            self._mirror_log(
+                                "[request] TIMEOUT waiting for server reply (or send timeout). "
+                                "Check: server process alive? correct ip/port? server stuck/not replying?"
+                            )
                             raise
                     # -------------------- DEBUG end --------------------
 
                     
-                    print("after timer request")
+                    self._mirror_log("after timer request")
 
-                    print(f"policy: request time {timer.get_time('request'):.2f}s")
+                    self._mirror_log(f"policy: request time {timer.get_time('request'):.2f}s")
 
                     step_info.update({
                         "request": message,
@@ -267,7 +279,7 @@ class GraspMode:
                     act_rows = delta_actions if getattr(delta_actions, "ndim", 1) > 1 else [delta_actions]
                     for sub_idx, action in enumerate(act_rows):
                         dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in action.tolist()]
-                        print(
+                        self._mirror_log(
                             "[action_controller_rx][delta_pos] "
                             f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
                             f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
@@ -282,7 +294,7 @@ class GraspMode:
 
                     if self._action_debug and (self._action_debug_counter % max(1, self._action_debug_every) == 0):
                         ee0 = eef_pose
-                        print(
+                        self._mirror_log(
                             "[rx][state] "
                             f"eef_xyz=({ee0[0]:+.4f},{ee0[1]:+.4f},{ee0[2]:+.4f}) "
                             f"eef_rpy(rad)=({ee0[3]:+.4f},{ee0[4]:+.4f},{ee0[5]:+.4f}) "
@@ -293,7 +305,7 @@ class GraspMode:
                         assert action[6] in [-1., 1., 0.], "please quantize gripper actions before passing it to me"
                         if self._action_debug and (self._action_debug_counter % max(1, self._action_debug_every) == 0):
                             dx, dy, dz, dr, dp, dyaw, g = [float(x) for x in action.tolist()]
-                            print(
+                            self._mirror_log(
                                 "[rx][delta_cmd] "
                                 f"step={cnt} dp=({dx:+.4f},{dy:+.4f},{dz:+.4f}) "
                                 f"drpy(rad)=({dr:+.4f},{dp:+.4f},{dyaw:+.4f}) "
@@ -309,7 +321,7 @@ class GraspMode:
 
                     step_info["actions"] = abs_actions
                     try:
-                        print(f"[control] {len(abs_actions)} actions returned; waiting for your Enter before each step...")
+                        self._mirror_log(f"[control] {len(abs_actions)} actions returned; waiting for your Enter before each step...")
                         self.robot_controller.execute_waypoints(abs_actions)
                     except RuntimeError:
                         continue
@@ -317,7 +329,7 @@ class GraspMode:
                     # ----- state_controller_tx_after (post execution) -----
                     eef_after = self.robot_controller.get_eef_pose()
                     dx, dy, dz, droll, dpitch, dyaw, grip = [float(x) for x in eef_after.tolist()]
-                    print(
+                    self._mirror_log(
                         "[state_controller_tx_after][delta_pos] "
                         f"dx={dx:+.6f}, dy={dy:+.6f}, dz={dz:+.6f} | "
                         f"[delta_orientation_rpy] droll={droll:+.6f}, dpitch={dpitch:+.6f}, dyaw={dyaw:+.6f} | "
@@ -331,20 +343,20 @@ class GraspMode:
                             last_target_pos, last_target_R, last_target_g = abs_actions[-1]
                             last_target_rpy = t3d.euler.mat2euler(last_target_R)
                             pos_err = np.linalg.norm(np.asarray(last_target_pos) - np.asarray(eef_after[:3]))
-                            print(
+                            self._mirror_log(
                                 "[rx][state_after] "
                                 f"eef_xyz=({eef_after[0]:+.4f},{eef_after[1]:+.4f},{eef_after[2]:+.4f}) "
                                 f"eef_rpy(rad)=({eef_after[3]:+.4f},{eef_after[4]:+.4f},{eef_after[5]:+.4f}) "
                                 f"grip={eef_after[6]:+.1f}"
                             )
-                            print(
+                            self._mirror_log(
                                 "[rx][target_last] "
                                 f"xyz=({float(last_target_pos[0]):+.4f},{float(last_target_pos[1]):+.4f},{float(last_target_pos[2]):+.4f}) "
                                 f"rpy(rad)=({float(last_target_rpy[0]):+.4f},{float(last_target_rpy[1]):+.4f},{float(last_target_rpy[2]):+.4f}) "
                                 f"grip={float(last_target_g):+.1f} | pos_err={pos_err:.4f}m"
                             )
                         except Exception as e:
-                            print("[rx][state_after] failed to read pose:", repr(e))
+                            self._mirror_log(f"[rx][state_after] failed to read pose: {repr(e)}")
 
                     recorder.submit_step(step_info)
 
@@ -380,45 +392,57 @@ class GraspMode:
         PIL.Image.fromarray(d_u8).save(bytes_io, format="PNG", compress_level=9)
         return bytes_io.getvalue()
 
+    def _mirror_log(self, msg: str):
+        print(msg)
+        self._mirror_buffer.append(msg)
+
+    def _mirror_sink(self, msg: str):
+        self._mirror_buffer.append(msg)
+
+    def _drain_mirror_logs(self):
+        lines = self._mirror_buffer
+        self._mirror_buffer = []
+        return lines
+
     def _on_keyboard_press(self, key):
         if hasattr(key, "char"):
             # open gripper
             if key.char == '=':
-                print('keyboard: force open gripper...')
+                self._mirror_log('keyboard: force open gripper...')
                 with self.robot_lock:
                     self.paused = True
                     self.robot_controller.move_gripper('open')
-                    print('keyboard: gripper opened, and paused')
+                    self._mirror_log('keyboard: gripper opened, and paused')
             # close gripper
             elif key.char == '-':
-                print('keyboard: force close gripper...')
+                self._mirror_log('keyboard: force close gripper...')
                 with self.robot_lock:
                     self.paused = True
                     self.robot_controller.move_gripper('close')
-                    print('keyboard: gripper closed, and paused')
+                    self._mirror_log('keyboard: gripper closed, and paused')
             # pause/resume
             elif key.char == 'p':
-                print('keyboard: ', 'pause...' if not self.paused else 'resume...')
+                self._mirror_log('keyboard: ' + ('pause...' if not self.paused else 'resume...'))
                 with self.robot_lock:
                     self.paused = not self.paused
-                    print('keyboard : ', 'paused' if self.paused else 'resumed')
+                    self._mirror_log('keyboard : ' + ('paused' if self.paused else 'resumed'))
             # quit
             elif key.char == 'q':
-                print('keyboard: finish trajectory')
+                self._mirror_log('keyboard: finish trajectory')
                 self.finished = True
             elif key.char == 'o':
-                print('keyboard: place object...')
+                self._mirror_log('keyboard: place object...')
                 with self.robot_lock:
                     self.paused = True
                     self._place_object()
-                print('keyboard: finished placing, you can resume (p) or finish (q)')
+                self._mirror_log('keyboard: finished placing, you can resume (p) or finish (q)')
             else:
                 pass
         else:
             if key == keyboard.Key.space:
                 with self.robot_lock:
                     self.paused = not self.paused
-                print('keyboard: ', 'pause' if self.paused else 'resume')
+                self._mirror_log('keyboard: ' + ('pause' if self.paused else 'resume'))
             elif key == keyboard.Key.esc:
                 exit(1)
 
@@ -451,15 +475,15 @@ class GraspMode:
         self._goto_init()
 
     def _goto_init(self):
-        print("in goto_init")
+        self._mirror_log("in goto_init")
         self.robot_controller.move_gripper('open')
-        print("after move_gripper")
+        self._mirror_log("after move_gripper")
         init_pos = [0.36307235, -0.00142398, 0.48912046]
         init_ori_mat = t3d.euler.euler2mat(-np.pi, 0., np.pi/4)
         self.robot_controller.execute_waypoints([(init_pos, init_ori_mat, 1)])
-        print("before wait_for_reach")
+        self._mirror_log("before wait_for_reach")
         self.robot_controller.wait_for_reach(common.POS_TOL, common.ROT_TOL, 5)
-        print("after wait_for_reach")
+        self._mirror_log("after wait_for_reach")
 
     def _compress_image(self, image):
         bytes_io = io.BytesIO()

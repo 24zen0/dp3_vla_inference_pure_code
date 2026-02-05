@@ -94,6 +94,8 @@ class FrankaROSController:
         self.latest_franka_state = None
         self.external_force = None
 
+        self._log_sink = None
+
         while self.latest_franka_state is None or self.external_force is None:
             time.sleep(0.1)
 
@@ -108,6 +110,15 @@ class FrankaROSController:
         # wait for the first transform
         time.sleep(0.3)
 
+    def set_log_sink(self, sink):
+        """Attach a sink to mirror logs elsewhere."""
+        self._log_sink = sink
+
+    def _emit(self, msg: str):
+        print(msg)
+        if self._log_sink is not None:
+            self._log_sink(msg)
+
     def _wait_for_user_step(self, idx, total, waypoint):
         """Pause before each control step so the operator can inspect the action."""
         pos, _, gripper_action = waypoint
@@ -121,7 +132,7 @@ class FrankaROSController:
         try:
             input(msg)
         except EOFError:
-            print("[step] stdin closed; continuing without pause.")
+            self._emit("[step] stdin closed; continuing without pause.")
 
     def set_waypoint(self, pos, ori_mat, force=False):
         if not force and self.abnormal:
@@ -149,19 +160,19 @@ class FrankaROSController:
                 self.abnormal = True
                 self._try_recover_from_error()
                 time.sleep(1)
-                print('recovery: moving up by 10cm...')
+                self._emit('recovery: moving up by 10cm...')
                 target = (self.last_waypoint[0] + np.random.uniform(low=[0., 0., 0.10], high=[0., 0., 0.10]), self.last_waypoint[1])
                 self.set_waypoint(*target, force=True)
                 try:
                     self._wait_for_reach(*target, pos_tol=0.01, rot_tol=10/180*np.pi, timeout=3, ignore_error=True)
                 except TimeoutError as e:
-                    print(f'recovery: wait for reach in monitor_robot_state time out: {e}')
+                    self._emit(f'recovery: wait for reach in monitor_robot_state time out: {e}')
                     continue
                     # Don't continue - fall through to reset abnormal state
-                print('recovery: finished moving up')
+                self._emit('recovery: finished moving up')
                 self.reset_history()
                 self.abnormal = False
-                print('recovery: robot recovered')
+                self._emit('recovery: robot recovered')
 
     def _try_recover_from_error(self):
         goal = ErrorRecoveryGoal()
@@ -169,9 +180,9 @@ class FrankaROSController:
         # the error recovery may not response if the robot is not in error mode
         # and there is no reliable way to check if the robot is in error mode
         # so we just wait for a fixed time
-        print(f'recovery: waiting for error recovery to finish from controller mode {self.robot_mode}')
+        self._emit(f'recovery: waiting for error recovery to finish from controller mode {self.robot_mode}')
         result = self.error_recovery_client.wait_for_result(timeout=rospy.Duration(5.0))
-        print(f'recovery: error recovery finished with result {result}')
+        self._emit(f'recovery: error recovery finished with result {result}')
 
     def _franka_state_callback(self, msg):
         self.latest_qpos = np.array(msg.q)
@@ -222,7 +233,7 @@ class FrankaROSController:
                 try:
                     self._wait_for_reach(*waypoint[:2], pos_tol=POS_TOL, rot_tol=ROT_TOL, timeout=1)
                 except TimeoutError as e:
-                    print(f"control: {e}")
+                    self._emit(f"control: {e}")
                 self.move_gripper(desired_gripper_status)
 
             self.set_waypoint(*waypoint[:2])
@@ -305,7 +316,7 @@ class FrankaROSController:
         return sum(self.gripper_joint_positions)
 
     def move_gripper(self, status):
-        print(f"[gripper] command: {status}")
+        self._emit(f"[gripper] command: {status}")
 
         if self.abnormal:
             raise RuntimeError('robot abnormal')
@@ -320,7 +331,7 @@ class FrankaROSController:
             self.gripper_grasp_client.send_goal(goal)
             self.gripper_grasp_client.wait_for_result(timeout=rospy.Duration(2))
         self.gripper_status = status
-        print(f"[gripper] executed: {status}")
+        self._emit(f"[gripper] executed: {status}")
 
     def update_tf(self, frame_id, xyz, rpy):
         msg = TransformStamped()
